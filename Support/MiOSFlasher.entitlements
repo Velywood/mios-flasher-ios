@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  让「加入热点」按钮能真正一键连上车机 Wi-Fi。
+	  只在带这个 entitlement 的签名包里生效（CI 的 adhoc-hotspot 变体已带上）。
+	  普通包没有它，按钮会自动降级为「复制密码 + 打开无线局域网设置」。
+	-->
+	<key>com.apple.developer.networking.HotspotConfiguration</key>
+	<true/>
+</dict>
+</plist>

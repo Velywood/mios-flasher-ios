@@ -1,0 +1,158 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch bundled MIOS assets from upstream v1.6.5
+        run: |
+          set -euo pipefail
+          mkdir -p App/Resources
+          curl -fsSL -o /tmp/miosflasher_v1.6.5.apk \
+            https://github.com/ampm801031-ux/ninebot-tft-miui-firmware/releases/download/v1.6.5/miosflasher_v1.6.5.apk
+          unzip -j -o /tmp/miosflasher_v1.6.5.apk 'assets/*' -d App/Resources
+          cat > /tmp/asset.sha256 <<'SUMS'
+          7a0cba320f928dc5d0cdc5b36ca7c8ef03cbc5890dc847d625c4c6dfd9bfa3ed  App/Resources/mios-tft.bin
+          5e1ad2ce64c94f03183f2679c8ab5abc6c83dca2040d34332291b1be55db0a6a  App/Resources/Stock_TFT_2.5.15_FullAB_Rollback.bin
+          73e8eac8f5a917b805d7e597a60b93c493f5386ce80bf4c7a3b2daa2106a2111  App/Resources/xiaomi_os.ntm
+          e80ea5e6d96458d6ef809e499b2cd52168902905ed93574c370896fc480f5860  App/Resources/eva_system01.ntm
+          ba476951b4cdb0fc5dbadf4d528b89354e91f66129dd672a3a47207de6c5fc71  App/Resources/bmw_id8.ntm
+          422d723a6f079c358e5a325cbe1919559d1780c13b4090e8a6d898f03e87c565  App/Resources/ktm_track_big.ntm
+          SUMS
+          sha256sum -c /tmp/asset.sha256
+          ls -lh App/Resources
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: |
+          brew update >/dev/null 2>&1 || true
+          brew install xcodegen
+
+      - name: Core protocol tests (MiOSFlasherCore)
+        working-directory: Packages/MiOSFlasherCore
+        run: swift test --parallel
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build app (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MiOSFlasher.xcodeproj \
+            -scheme MiOSFlasher \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -n1)"
+          echo "APP_PATH=$APP_PATH"
+          echo "==> 包内布局（应全部位于 .app 根目录）"
+          find "$APP_PATH" -maxdepth 1 -mindepth 1 | sort
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP_PATH" out/Payload/
+          cd out
+          # -X：不要写入 macOS 扩展属性/AppleDouble，避免签名工具把 __MACOSX 当资源
+          zip -X -qry MiOSFlasher-1.6.5-unsigned.ipa Payload
+          ls -lh MiOSFlasher-1.6.5-unsigned.ipa
+
+      - name: Ad-hoc sign (adds LC_CODE_SIGNATURE + _CodeSignature/CodeResources)
+        run: |
+          set -euo pipefail
+          rm -rf adhoc && mkdir -p adhoc/Payload
+          cp -R "out/Payload/MiOSFlasher.app" adhoc/Payload/
+          APP="adhoc/Payload/MiOSFlasher.app"
+          codesign --force --sign - --deep --timestamp=none "$APP"
+          echo "==> 签名信息"
+          codesign -dv --verbose=4 "$APP" 2>&1 | sed -n '1,20p'
+          echo "==> CodeResources"
+          ls -l "$APP/_CodeSignature"
+          cd adhoc
+          zip -X -qry MiOSFlasher-1.6.5-adhoc.ipa Payload
+          ls -lh MiOSFlasher-1.6.5-adhoc.ipa
+
+      - name: Ad-hoc sign with HotspotConfiguration entitlement (可选变体)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          rm -rf adhoc-hotspot && mkdir -p adhoc-hotspot/Payload
+          cp -R "out/Payload/MiOSFlasher.app" adhoc-hotspot/Payload/
+          APP="adhoc-hotspot/Payload/MiOSFlasher.app"
+          codesign --force --sign - --deep --timestamp=none \
+            --entitlements Support/MiOSFlasher.entitlements "$APP"
+          echo "==> 签名信息"
+          codesign -dv --verbose=4 "$APP" 2>&1 | sed -n '1,20p'
+          echo "==> entitlements"
+          codesign -d --entitlements :- "$APP" 2>/dev/null
+          cd adhoc-hotspot
+          zip -X -qry MiOSFlasher-1.6.5-adhoc-hotspot.ipa Payload
+          ls -lh MiOSFlasher-1.6.5-adhoc-hotspot.ipa
+
+      - name: Verify both IPAs
+        run: |
+          set -euo pipefail
+          for IPA in out/MiOSFlasher-1.6.5-unsigned.ipa adhoc/MiOSFlasher-1.6.5-adhoc.ipa; do
+            echo "===== $IPA"
+            unzip -l "$IPA"
+            if unzip -l "$IPA" | grep -q '__MACOSX'; then
+              echo "::error::$IPA 含 __MACOSX 条目"; exit 1
+            fi
+          done
+          echo "==> ad-hoc 包必须含 _CodeSignature"
+          unzip -l adhoc/MiOSFlasher-1.6.5-adhoc.ipa | grep -q '_CodeSignature/CodeResources' || { echo "::error::缺少 CodeResources"; exit 1; }
+          echo "OK"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiOSFlasher-ipa
+          path: |
+            out/MiOSFlasher-1.6.5-unsigned.ipa
+            adhoc/MiOSFlasher-1.6.5-adhoc.ipa
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload hotspot variant
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiOSFlasher-ipa-hotspot
+          path: adhoc-hotspot/MiOSFlasher-1.6.5-adhoc-hotspot.ipa
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/MiOSFlasher-1.6.5-unsigned.ipa
+            adhoc/MiOSFlasher-1.6.5-adhoc.ipa
+            adhoc-hotspot/MiOSFlasher-1.6.5-adhoc-hotspot.ipa
