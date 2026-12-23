@@ -1,0 +1,3 @@
+name: Ping
+on:/n  workflow_dispatch:/njobs:/n  ping:/n    runs-on: macos-15
+    steps:/n      - run: echo hi
